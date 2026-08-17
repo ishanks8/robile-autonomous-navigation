@@ -21,6 +21,9 @@ import heapq
 import rclpy
 from rclpy.node import Node
 
+import numpy as np
+from scipy.ndimage import distance_transform_edt
+
 from nav_msgs.msg import OccupancyGrid, Path
 from geometry_msgs.msg import PoseStamped
 import tf2_ros
@@ -56,13 +59,13 @@ class AStarPlannerNode(Node):
 
     def __init__(self):
         super().__init__('a_star_planner_node')
-        
+
         map_qos = QoSProfile(
             depth=1,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
             reliability=ReliabilityPolicy.RELIABLE
         )
-        
+
         # Subscribers
         self.map_sub = self.create_subscription(
             OccupancyGrid,
@@ -88,7 +91,7 @@ class AStarPlannerNode(Node):
         self.map_data = None
         self.map_info = None
         self.map_yaw = 0.0
-        self.inflated_grid = None  # 2D list: True = obstacle/inflated, False = free
+        self.inflated_grid = None  # 2D array: True = obstacle/inflated, False = free ([x][y])
 
         self.get_logger().info(
             f'A* Planner initialized. Subscribed to /map and {GOAL_TOPIC}. '
@@ -109,29 +112,25 @@ class AStarPlannerNode(Node):
         height = self.map_info.height
         res = self.map_info.resolution
 
-        # Initialize grid (False = free space)
-        self.inflated_grid = [[False for _ in range(height)] for _ in range(width)]
-
         # Determine inflation cell radius
         inflation_cells = int(math.ceil(ROBOT_RADIUS / res))
 
-        # First pass: Identify obstacle cells
-        obstacle_cells = []
-        for y in range(height):
-            for x in range(width):
-                idx = y * width + x
-                val = self.map_data[idx]
-                if val >= OCCUPANCY_THRESHOLD or val == -1:  # Unknown (-1) treated as obstacle
-                    obstacle_cells.append((x, y))
+        # OccupancyGrid.data is row-major: idx = y * width + x  ->  reshape (height, width)
+        grid = np.array(self.map_data, dtype=np.int16).reshape((height, width))
+        blocked = (grid >= OCCUPANCY_THRESHOLD) | (grid == -1)  # unknown (-1) treated as obstacle
 
-        # Second pass: Inflate around obstacles
-        for ox, oy in obstacle_cells:
-            for dx in range(-inflation_cells, inflation_cells + 1):
-                for dy in range(-inflation_cells, inflation_cells + 1):
-                    nx, ny = ox + dx, oy + dy
-                    if 0 <= nx < width and 0 <= ny < height:
-                        if math.hypot(dx, dy) * res <= ROBOT_RADIUS:
-                            self.inflated_grid[nx][ny] = True
+        # Vectorized inflation via distance transform.
+        # (Previously: a triple-nested pure-Python loop that scanned a full window around
+        # EVERY obstacle/unknown cell -- for a typical map this is hundreds of thousands of
+        # interpreted-Python iterations, taking multi-second, single-core-pegging CPU time on
+        # every map update. That spike, running on the same onboard computer as amcl, was
+        # starving other processes' real-time scan/TF processing. distance_transform_edt does
+        # the equivalent work in one vectorized C call, in milliseconds.)
+        dist_cells = distance_transform_edt(~blocked)
+        inflated = dist_cells <= inflation_cells
+
+        # Convert from (height, width) row-major back to this node's [x][y] convention
+        self.inflated_grid = inflated.T
 
         self.get_logger().info(
             f'Map received ({width}x{height} @ {res:.3f}m/cell, Yaw: {self.map_yaw:.3f} rad). '
@@ -143,7 +142,7 @@ class AStarPlannerNode(Node):
         """Convert world coordinates (meters) to map grid indices (x, y) accounting for Map Yaw."""
         if self.map_info is None:
             return None, None
-        
+
         ox = self.map_info.origin.position.x
         oy = self.map_info.origin.position.y
         res = self.map_info.resolution

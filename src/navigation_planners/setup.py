@@ -27,6 +27,7 @@ setup(
         'console_scripts': [
             'a_star_node = navigation_planners.a_star_planner_node:main',
             'potential_field_node = navigation_planners.potential_field_node:main',
+            'particle_filter_node = navigation_planners.particle_filter_node:main',
         ],
     },
 )
