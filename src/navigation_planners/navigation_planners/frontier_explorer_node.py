@@ -83,6 +83,9 @@ class FrontierExplorer(Node):
                 self.spin_timer.cancel()
                 self.explore_timer = self.create_timer(self.exploration_timer, self.explore_callback)
 
+# =========================================================================
+    # Phase 2: Wavefront Exploration (Clearance-Aware & Auto-Recovering)
+    # =========================================================================
     def explore_callback(self):
         if self.map_data is None:
             return
@@ -96,16 +99,17 @@ class FrontierExplorer(Node):
             last_rx, last_ry = self.last_robot_pose
             dist_moved = math.hypot(rx - last_rx, ry - last_ry)
             
-            # If the robot hasn't moved enough since the last cycle, it is stuck
             if dist_moved < self.stuck_tolerance:
                 self.get_logger().warn("Robot is STUCK! Blacklisting the current goal area.")
                 self.blacklist.append(self.last_goal)
-                self.last_goal = None  # Reset so we don't blacklist it repeatedly
+                self.last_goal = None  
 
         self.last_robot_pose = (rx, ry)
 
         res = self.map_info.resolution
-        free_space = (self.map_data == 0)
+        
+        # FIX 1: Tolerate SLAM noise (0 to 10 is considered free space)
+        free_space = (self.map_data >= 0) & (self.map_data <= 10)
         unknown_space = (self.map_data == -1)
         clearance_map = ndimage.distance_transform_edt(free_space) * res
 
@@ -118,7 +122,6 @@ class FrontierExplorer(Node):
         if num_features == 0:
             self.get_logger().info("Environment fully enclosed by barricades. Exploration complete!")
             self.get_logger().info("Returning to starting position (0, 0)...")
-            
             self.explore_timer.cancel()
             
             home_goal = PoseStamped()
@@ -145,14 +148,14 @@ class FrontierExplorer(Node):
             target_x = (center_x_cell * res) + origin_x
             target_y = (center_y_cell * res) + origin_y
 
-            # --- Phantom & Blacklist Rejection ---
-            # Ignore frontiers that are closer than 0.5m (LIDAR shadow noise)
             dist_to_robot = math.hypot(target_x - rx, target_y - ry)
-            if dist_to_robot < 0.5:
+            
+            # FIX 2: Relaxed Phantom filter to 0.25m
+            if dist_to_robot < 0.25:
                 continue
             
-            # Ignore frontiers that fall inside a blacklisted zone (0.8m radius)
-            is_blacklisted = any(math.hypot(target_x - bx, target_y - by) < 0.8 for bx, by in self.blacklist)
+            # FIX 3: Shrink Blacklist radius to 0.4m
+            is_blacklisted = any(math.hypot(target_x - bx, target_y - by) < 0.4 for bx, by in self.blacklist)
             if is_blacklisted:
                 continue
 
@@ -172,7 +175,6 @@ class FrontierExplorer(Node):
                                         safe_x_m = (check_x * res) + origin_x
                                         safe_y_m = (check_y * res) + origin_y
                                         
-                                        # Ensure safe cell isn't inside robot footprint
                                         if math.hypot(safe_x_m - rx, safe_y_m - ry) > 0.3:
                                             min_distance = dist_to_robot
                                             best_goal = (safe_x_m, safe_y_m)
@@ -181,6 +183,7 @@ class FrontierExplorer(Node):
                         if safe_found: break
                     if safe_found: break
 
+        # FIX 4: Auto-Recovery Fallback
         if best_goal:
             self.last_goal = best_goal
             self.get_logger().info(f"Targeting Frontier at X: {best_goal[0]:.2f}, Y: {best_goal[1]:.2f}")
@@ -193,6 +196,12 @@ class FrontierExplorer(Node):
             goal_msg.pose.orientation.w = 1.0
 
             self.pub_goal.publish(goal_msg)
+        else:
+            # If we reach this point, frontiers exist but ALL were rejected.
+            self.get_logger().info("Valid frontiers found, but all were filtered (too close or blacklisted).")
+            if len(self.blacklist) > 0:
+                self.get_logger().warn("Stranded! Wiping blacklist memory to force recovery...")
+                self.blacklist = []
 
 def main(args=None):
     rclpy.init(args=args)
