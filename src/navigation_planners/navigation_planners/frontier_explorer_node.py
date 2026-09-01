@@ -15,30 +15,31 @@ class FrontierExplorer(Node):
     def __init__(self):
         super().__init__('frontier_explorer_node')
 
-        # --- Parameters ---
         self.min_frontier_size = 15     
         self.exploration_timer = 5.0    
 
-        # --- State ---
         self.map_data = None
         self.map_info = None
 
-        # --- TF Setup ---
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        # --- ROS 2 Interfaces ---
         self.sub_map = self.create_subscription(OccupancyGrid, '/map', self.map_callback, 10)
         self.pub_goal = self.create_publisher(PoseStamped, '/goal_pose', 10)
         self.pub_cmd_vel = self.create_publisher(Twist, '/cmd_vel', 10)
 
         # --- State Machine & Spin Parameters ---
         self.state = 'WAITING'
-        self.spin_duration = 15.0  # Seconds
-        self.spin_speed = 0.3     # Rad/s
+        self.spin_duration = 15.0  
+        self.spin_speed = 0.3     
         self.spin_start_time = None
 
-        # A fast 10Hz timer for smooth motor control during the spin
+        # --- Anti-Stuck & Blacklist System ---
+        self.last_robot_pose = None
+        self.last_goal = None
+        self.blacklist = []
+        self.stuck_tolerance = 0.15  # Must move at least 15cm every 5 seconds
+
         self.spin_timer = self.create_timer(0.1, self.spin_callback)
         self.explore_timer = None 
 
@@ -57,15 +58,12 @@ class FrontierExplorer(Node):
         except TransformException as ex:
             return None, None
 
-    # =========================================================================
-    # Phase 1: Initialization Spin
-    # =========================================================================
     def spin_callback(self):
         if self.state == 'WAITING':
             if self.map_data is not None and self.get_robot_pose()[0] is not None:
                 self.state = 'SPINNING'
                 self.spin_start_time = self.get_clock().now()
-                self.get_logger().info("Map received! Executing 360-degree initialization spin...")
+                self.get_logger().info("Map received! Executing initialization spin...")
             return
 
         if self.state == 'SPINNING':
@@ -85,9 +83,6 @@ class FrontierExplorer(Node):
                 self.spin_timer.cancel()
                 self.explore_timer = self.create_timer(self.exploration_timer, self.explore_callback)
 
-    # =========================================================================
-    # Phase 2: Wavefront Exploration (Clearance-Aware)
-    # =========================================================================
     def explore_callback(self):
         if self.map_data is None:
             return
@@ -96,21 +91,28 @@ class FrontierExplorer(Node):
         if rx is None:
             return
 
+        # --- Stuck Detection System ---
+        if self.last_robot_pose is not None and self.last_goal is not None:
+            last_rx, last_ry = self.last_robot_pose
+            dist_moved = math.hypot(rx - last_rx, ry - last_ry)
+            
+            # If the robot hasn't moved enough since the last cycle, it is stuck
+            if dist_moved < self.stuck_tolerance:
+                self.get_logger().warn("Robot is STUCK! Blacklisting the current goal area.")
+                self.blacklist.append(self.last_goal)
+                self.last_goal = None  # Reset so we don't blacklist it repeatedly
+
+        self.last_robot_pose = (rx, ry)
+
         res = self.map_info.resolution
-        
-        # --- 1. Identify Regions & Calculate Clearance ---
         free_space = (self.map_data == 0)
         unknown_space = (self.map_data == -1)
-
-        # Calculates distance from every free cell to the nearest wall/void in meters
         clearance_map = ndimage.distance_transform_edt(free_space) * res
 
-        # --- 2. Vectorized Wavefront ---
         struct = ndimage.generate_binary_structure(2, 1)
         dilated_unknown = ndimage.binary_dilation(unknown_space, structure=struct)
         frontier_mask = free_space & dilated_unknown
 
-        # --- 3. Clustering & End-of-Exploration Trigger ---
         labeled_array, num_features = ndimage.label(frontier_mask, structure=struct)
         
         if num_features == 0:
@@ -126,10 +128,8 @@ class FrontierExplorer(Node):
             home_goal.pose.position.y = 0.0
             home_goal.pose.orientation.w = 1.0
             self.pub_goal.publish(home_goal)
-            
             return
 
-        # --- 4. Find Best Frontier & Apply Clearance Safe-Search ---
         best_goal = None
         min_distance = float('inf')
         origin_x = self.map_info.origin.position.x
@@ -145,11 +145,19 @@ class FrontierExplorer(Node):
             target_x = (center_x_cell * res) + origin_x
             target_y = (center_y_cell * res) + origin_y
 
-            dist = math.hypot(target_x - rx, target_y - ry)
+            # --- Phantom & Blacklist Rejection ---
+            # Ignore frontiers that are closer than 0.5m (LIDAR shadow noise)
+            dist_to_robot = math.hypot(target_x - rx, target_y - ry)
+            if dist_to_robot < 0.5:
+                continue
+            
+            # Ignore frontiers that fall inside a blacklisted zone (0.8m radius)
+            is_blacklisted = any(math.hypot(target_x - bx, target_y - by) < 0.8 for bx, by in self.blacklist)
+            if is_blacklisted:
+                continue
 
-            if dist < min_distance:
+            if dist_to_robot < min_distance:
                 start_x, start_y = int(center_x_cell), int(center_y_cell)
-                # Spiral outward up to 0.6m looking for a spot that beats A*'s 0.2m inflation
                 search_radius = int(0.6 / res) 
                 
                 safe_found = False
@@ -160,28 +168,23 @@ class FrontierExplorer(Node):
                                 check_x, check_y = start_x + dx, start_y + dy
                                 
                                 if 0 <= check_x < self.map_info.width and 0 <= check_y < self.map_info.height:
-                                    
-                                    # Guarantee the cell has at least 0.22m of clearance from EVERYTHING
                                     if clearance_map[check_y, check_x] > 0.22:
                                         safe_x_m = (check_x * res) + origin_x
                                         safe_y_m = (check_y * res) + origin_y
                                         
-                                        if math.hypot(safe_x_m - rx, safe_y_m - ry) > 0.1:
-                                            min_distance = dist
+                                        # Ensure safe cell isn't inside robot footprint
+                                        if math.hypot(safe_x_m - rx, safe_y_m - ry) > 0.3:
+                                            min_distance = dist_to_robot
                                             best_goal = (safe_x_m, safe_y_m)
                                             safe_found = True
                                             break
-                        if safe_found:
-                            break
-                    if safe_found:
-                        break
-                
-                if not safe_found:
-                     best_goal = (rx, ry)
+                        if safe_found: break
+                    if safe_found: break
 
-        # --- 5. Publish Goal ---
         if best_goal:
+            self.last_goal = best_goal
             self.get_logger().info(f"Targeting Frontier at X: {best_goal[0]:.2f}, Y: {best_goal[1]:.2f}")
+            
             goal_msg = PoseStamped()
             goal_msg.header.stamp = self.get_clock().now().to_msg()
             goal_msg.header.frame_id = 'map'
