@@ -34,7 +34,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 GOAL_TOPIC = '/goal_pose'      # Topic for goal input
 GLOBAL_PLAN_TOPIC = '/global_plan'
 
-ROBOT_RADIUS = 0.20            # [m] Safety inflation around walls (Adjusted for narrow paths)
+ROBOT_RADIUS = 0.20            # [m] Safety inflation around walls
 OCCUPANCY_THRESHOLD = 50       # Grid cell values > this are considered obstacles (0-100)
 
 WAYPOINT_SPACING = 0.40        # [m] Target distance between downsampled waypoints
@@ -119,18 +119,14 @@ class AStarPlannerNode(Node):
         grid = np.array(self.map_data, dtype=np.int16).reshape((height, width))
         blocked = (grid >= OCCUPANCY_THRESHOLD) | (grid == -1)  # unknown (-1) treated as obstacle
 
-        # Vectorized inflation via distance transform.
-        # (Previously: a triple-nested pure-Python loop that scanned a full window around
-        # EVERY obstacle/unknown cell -- for a typical map this is hundreds of thousands of
-        # interpreted-Python iterations, taking multi-second, single-core-pegging CPU time on
-        # every map update. That spike, running on the same onboard computer as amcl, was
-        # starving other processes' real-time scan/TF processing. distance_transform_edt does
-        # the equivalent work in one vectorized C call, in milliseconds.)
-        dist_cells = distance_transform_edt(~blocked)
-        inflated = dist_cells <= inflation_cells
-
-        # Convert from (height, width) row-major back to this node's [x][y] convention
-        self.inflated_grid = inflated.T
+        # FIX: Prevent the entire map from becoming an obstacle if no walls exist yet
+        if not np.any(blocked):
+            self.inflated_grid = np.zeros((width, height), dtype=bool)
+        else:
+            # Vectorized inflation via distance transform
+            dist_cells = distance_transform_edt(~blocked)
+            inflated = dist_cells <= inflation_cells
+            self.inflated_grid = inflated.T
 
         self.get_logger().info(
             f'Map received ({width}x{height} @ {res:.3f}m/cell, Yaw: {self.map_yaw:.3f} rad). '
@@ -162,9 +158,11 @@ class AStarPlannerNode(Node):
         mx = int(x_rot / res)
         my = int(y_rot / res)
 
-        if 0 <= mx < self.map_info.width and 0 <= my < self.map_info.height:
-            return mx, my
-        return None, None
+        # FIX: Clamp to map boundaries instead of rejecting
+        mx = max(0, min(mx, self.map_info.width - 1))
+        my = max(0, min(my, self.map_info.height - 1))
+
+        return mx, my
 
     def map_to_world(self, mx, my):
         """Convert map grid indices (x, y) to world coordinates (meters) accounting for Map Yaw."""
@@ -190,7 +188,7 @@ class AStarPlannerNode(Node):
 
     # ── Nearest Free Cell Recovery ────────────────────────────────────────────
 
-    def find_nearest_free_cell(self, mx, my, max_radius_m=0.5):
+    def find_nearest_free_cell(self, mx, my, max_radius_m=1.0):
         """
         If (mx, my) sits in an obstacle or inflated region, search in an expanding square
         to find the closest free walkable cell within max_radius_m.
@@ -203,19 +201,22 @@ class AStarPlannerNode(Node):
         width = self.map_info.width
         height = self.map_info.height
 
-        best_cell = None
-        min_dist = float('inf')
-
+        # FIX: Only check the perimeter of the expanding box to save CPU
         for r in range(1, max_search_cells + 1):
+            best_cell = None
+            min_dist = float('inf')
+            
             for dx in range(-r, r + 1):
                 for dy in range(-r, r + 1):
-                    nx, ny = mx + dx, my + dy
-                    if 0 <= nx < width and 0 <= ny < height:
-                        if not self.inflated_grid[nx][ny]:
-                            dist = math.hypot(dx, dy)
-                            if dist < min_dist:
-                                min_dist = dist
-                                best_cell = (nx, ny)
+                    if abs(dx) == r or abs(dy) == r:
+                        nx, ny = mx + dx, my + dy
+                        if 0 <= nx < width and 0 <= ny < height:
+                            if not self.inflated_grid[nx][ny]:
+                                dist = math.hypot(dx, dy)
+                                if dist < min_dist:
+                                    min_dist = dist
+                                    best_cell = (nx, ny)
+            
             if best_cell is not None:
                 self.get_logger().info(
                     f'Adjusted cell ({mx}, {my}) inside obstacle to nearest free cell {best_cell}.')
