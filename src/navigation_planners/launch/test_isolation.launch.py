@@ -1,21 +1,35 @@
 import os
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
 
+
+def launch_rviz(context):
+    """Start RViz, loading a layout only if rviz_config was given."""
+    config = LaunchConfiguration('rviz_config').perform(context)
+    return [Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2',
+        arguments=['-d', os.path.expanduser(config)] if config else [],
+        output='screen'
+    )]
+
+
 def generate_launch_description():
     nav2_bringup_dir = get_package_share_directory('nav2_bringup')
     pkg_share = get_package_share_directory('navigation_planners')
 
-    default_map_path = '/home/vishv/amr-team-VBI/src/my_lab_map5new.yaml'
+    default_map_path = os.path.join(pkg_share, 'maps', 'my_lab_map5new.yaml')
     default_params_file = os.path.join(pkg_share, 'config', 'nav2_params.yaml')
 
-    rviz_config_dir = os.path.expanduser('~/.rviz2/AMR1.rviz')
-    if not os.path.exists(rviz_config_dir):
-        rviz_config_dir = os.path.abspath('.rviz2/AMR1.rviz')
+    # Optional RViz layout. Without it, RViz opens with its default view.
+    rviz_config_arg = DeclareLaunchArgument(
+        'rviz_config', default_value='', description='Path to an RViz config file'
+    )
 
     map_yaml_arg = DeclareLaunchArgument(
         'map', default_value=default_map_path, description='Path to map yaml'
@@ -41,18 +55,13 @@ def generate_launch_description():
     )
 
     # Launch RViz2 immediately
-    rviz_node = Node(
-        package='rviz2',
-        executable='rviz2',
-        name='rviz2',
-        output='screen',
-        arguments=['-d', rviz_config_dir] if os.path.exists(rviz_config_dir) else []
-    )
+    rviz_node = OpaqueFunction(function=launch_rviz)
 
     return LaunchDescription([
         map_yaml_arg,
         use_sim_time_arg,
         params_file_arg,
+        rviz_config_arg,
         localization_launch,
         rviz_node
     ])

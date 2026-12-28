@@ -1,103 +1,92 @@
+# Autonomous Navigation on a KELO Robile (ROS 2)
 
-# AMR FINAL PROJECT
+Navigation, localisation and exploration for a real KELO Robile robot, in one ROS 2 Humble package written in Python. It was built by a team of three for the Autonomous Mobile Robots course at Hochschule Bonn-Rhein-Sieg in 2026.
 
+- **Navigation:** an A* global planner with a potential field local planner that avoids obstacles seen by the laser scanner
+- **Localisation:** our own particle filter (Monte Carlo localisation), compared with Nav2's AMCL
+- **Exploration:** a frontier explorer that maps an unknown area together with `slam_toolbox`
 
-## Important Information
+![Map of the test corridor](docs/lab_map.png)
 
-| Item | Details |
-|------|---------|
-| Assignment Release | 1 July 2026 |
-| Due Date | **28 September 2026, 23:59 CET** |
-| Repository Visibility | Public |
-| Team Size | 3–4 students |
-| Submission | Prepare a report with the format explained in class and Submit the GitHub repository URL on LEA |
+*Map of the test corridor. The image covers 12.5 × 6.8 m at 5 cm per cell.*
 
+## Results
 
-# Getting Started
+Measured on the real robot in the corridor outside the lab.
 
-## Step 1
+| Task | Metric | Result |
+|---|---|---|
+| Navigation | Goals reached | 4 of 5 |
+| Navigation | Position error at reached goals | 2.8–4.5 cm |
+| Localisation | Position error, ours / AMCL | 1.8 cm / 1.4 cm |
+| Localisation | Heading error, ours / AMCL | 9.5° / 5.2° |
+| Localisation | Convergence time, ours / AMCL | 12.4 s / 8.5 s |
+| Exploration | Duration of the run | 4.5 min |
+| Exploration | Goals sent / blacklisted | 24 / 4 |
 
-Click **Use this template** (green button at the top of this page).
+The fifth navigation goal timed out after 45 s because the robot oscillated close to the target.
 
-## Step 2
+## How it works
 
-Create a new repository using the following naming convention:
+| Node | What it does |
+|---|---|
+| `a_star_node` | Inflates obstacles by 20 cm, runs 8-connected A* on `/map` and publishes waypoints about 40 cm apart on `/global_plan` |
+| `potential_field_node` | Follows the waypoints. Each waypoint attracts the robot, laser hits within 1 m repel it, and the result is sent to `/cmd_vel` |
+| `particle_filter_node` | Tracks 300 particles using an odometry motion model and a likelihood field built from the map. Scores every 12th laser beam, resamples with low variance and publishes the `map → odom` transform |
+| `frontier_explorer_node` | Turns once to start the map, then drives to the nearest usable frontier. Goals need at least 22 cm of clearance, and goals where the robot gets stuck are blacklisted |
 
-```
-amr-team-<team_name>
-```
+The explorer sends its goals to `/goal_pose`, so exploration uses the same planners as normal navigation.
 
-Replace '<team_name>' with your desired team name.
+## Setup
 
-## Step 3
-
-Set the repository visibility to **Public** and create the repository.
-
-## Step 4
-
-Invite your team members as collaborators to the repository.
-
-```
-Settings
-    ↓
-Collaborators
-    ↓
-Add people
-```
-
-## Step 5
-
-Clone your repository
-
-example:
+You need Ubuntu 22.04, ROS 2 Humble and a robot (or simulation) that provides `/scan`, `/odom` and the `odom → base_link` transform.
 
 ```bash
-git clone https://github.com/amr-team-<team_name>.git
+git clone https://github.com/ishanks8/robile-autonomous-navigation.git
+cd robile-autonomous-navigation
+rosdep install --from-paths src --ignore-src -r -y
+colcon build --packages-select navigation_planners
+source install/setup.bash
 ```
 
-## Finally
+## Usage
 
-Work collaboratively by splitting the tasks among team members and individually push your code to the repository.
+Each launch file starts exactly one source of the `map → odom` transform, so run only one at a time.
 
-## Important Note
+```bash
+# Navigation with our particle filter
+ros2 launch navigation_planners custom_mcl.launch.py
 
-- Team members work is evaluated based on your commit history, if  we do not see any commits from a team member then we cannot consider their contribution. 
+# Navigation with Nav2's AMCL
+ros2 launch navigation_planners full_nav_system.launch.py
 
-- You can use issue boards and other tools to create issues and pull requests to manage your work and better showcase collaboration.
+# Exploration and mapping with slam_toolbox
+ros2 launch navigation_planners exploration.launch.py
 
-- Make sure you record almost every session because you need a working video to add into the report. Make sure to take screenshots, screenrecords etc to document your work in an effective manner.
+# AMCL only, without our planners
+ros2 launch navigation_planners test_isolation.launch.py
+```
 
-- The robots in the lab are prone to issues so finish everything on simulation as fast as you can and start testing as soon as you can, do not wait until the last moment.
+In RViz, set the fixed frame to `map`. For the two navigation launch files, first set the start position with **2D Pose Estimate**, then send a target with **2D Goal Pose**.
 
-- Make sure to use only one branch to track all of your codes and also do not upload entire folders on to Github, use a gitignore and keep only required files on there.
+Options:
 
-- Write a nice Readme file on how to use the codes and also explain your approach for the tasks and also any challenges you faced, Feel free to modify this file.
+- `map:=/path/to/map.yaml` uses your own map instead of the lab map (not for exploration)
+- `rviz_config:=/path/to/layout.rviz` loads your RViz layout
 
-- Ensure when leaving the lab you charge the robots for next team that is coming or if you are the last team unplug the robot, switch it off and then leave.
+**Safety:** `exploration.launch.py` moves the robot by itself after a few seconds, starting with a turn on the spot. Clear the area and keep the emergency stop within reach.
 
-- Feel free to post any issues you faced on LEA, always refer to the documentation when in confusion and retrace your steps.
----
+## Known limitations
 
-# AMR Project
+- The planner only drives forwards and turns, although the Robile can also move sideways.
+- The particle filter resamples on every scan with a fixed number of particles, so it can't recover on its own if it gets completely lost.
+- Heading error grows during turns, partly because the wheel odometry lags when the drives change direction.
+- Frontiers are chosen by distance only, which can cause extra driving back and forth.
 
-## Project Objectives
+## Team
 
-The objective of this project is that you deploy some of the functionalities that were discussed during the course on a real robot platform. In particular, we want to have functionalities for path and motion planning, localisation, and environment exploration on the robot.
+Vishv Raval, Bharvi Patel and Ishank Sharma.
 
-We will particularly use the Robile platform during the project; you are already familiar with this robot from the simulation you have been using throughout the semester as well as from the few practical lab sessions that we have had.
+**My part (Ishank):** getting navigation running on the real robot (TF frames, sensors, tuning and debugging) and the particle filter localisation.
 
-## Task Description
-
-The project consists of three parts that are building on each other: (i) path and motion planning, (ii) localisation, and (iii) environment exploration.
-
-### 1. Path and Motion Planning
-
-You have already implemented a *potential field planner* in one of your assignments. In this first part of the project, you need to port your implementation to the real robot and ensure that it is working as well as it was in the simulated environment so that you can navigate towards global goals while avoiding obstacles. Then, integrate your potential field planner with a global path planner, namely first use a path planner (e.g. A*) to find a rough global trajectory of waypoints that the robot can follow to reach a goal and then use the potential field planner to navigate between the waypoints. This will make your potential field planner applicable to large environments, where it can navigate given an environment map.
-
-### 2. Localisation
-
-In one of the course lectures, we discussed Monte Carlo localisation as a practical solution to the robot localisation problem in an existing map. In this second part of the project, your objective is to implement your very own particle filter that you then integrate on the Robile. You should implement the simple version of the filter that we discussed in the lecture; however, if you have time and interest, you are free to additionally explore extensions / improvements to the algorithm, for example in the form of the adaptive Monte Carlo approach that we mentioned in the lecture.
-
-### 3. Environment Exploration
-
-The final objective of the project is to incorporate an environment exploration functionality to the robot. This will have to be combined with a SLAM component, namely you will need your exploration component to select poses to explore and a SLAM component that will take care of actually creating a map. The exploration algorithm should ideally select poses at the map fringe (i.e. poses that are at the boundary between the explored and unexplored region), but you are free to explore different pose selection strategies in your implementation.
+We developed and ran the project on Vishv's laptop, so the original commits are under his account. The original repository is [vishv2609/amr-team-VBI](https://github.com/vishv2609/amr-team-VBI).
