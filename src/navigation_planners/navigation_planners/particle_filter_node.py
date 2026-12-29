@@ -10,7 +10,7 @@ from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 from nav_msgs.msg import OccupancyGrid, Odometry
 from sensor_msgs.msg import LaserScan
 from geometry_msgs.msg import PoseWithCovarianceStamped, PoseArray, Pose, TransformStamped
-from tf2_ros import TransformBroadcaster
+from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
 import tf_transformations
 
 class MonteCarloLocalizer(Node):
@@ -38,9 +38,14 @@ class MonteCarloLocalizer(Node):
         
         self.last_odom_pose = None
         self.is_initialized = False
+        self.moved = True             # True if a correction is due (robot moved or was re-seeded)
+        self.last_estimate = None     # Last (x, y, yaw) in the map frame
+        self.laser_offset = None      # (x, y, yaw) of the laser in base_link, read once from TF
 
-        # --- TF Broadcaster ---
+        # --- TF ---
         self.tf_broadcaster = TransformBroadcaster(self)
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
         # --- QoS Setup ---
         map_qos = QoSProfile(
@@ -110,6 +115,7 @@ class MonteCarloLocalizer(Node):
         self.weights = np.ones(self.num_particles) / self.num_particles
 
         self.is_initialized = True
+        self.moved = True
         self.publish_particles(msg.header.stamp)
         self.get_logger().info(f"Particles seeded around x={x:.2f}, y={y:.2f}, yaw={yaw:.2f}")
 
@@ -156,13 +162,43 @@ class MonteCarloLocalizer(Node):
         self.particles[:, 2] = np.arctan2(np.sin(self.particles[:, 2]), np.cos(self.particles[:, 2]))
 
         self.last_odom_pose = current_odom
+        self.moved = True
 
     # =========================================================================
     # 4. Sensor Model (Likelihood Field Correction) & Resampling
     # =========================================================================
+    def get_laser_offset(self, laser_frame):
+        """Mounting position of the laser in base_link. It is fixed, so look it up once."""
+        if self.laser_offset is None:
+            try:
+                t = self.tf_buffer.lookup_transform('base_link', laser_frame, rclpy.time.Time())
+            except TransformException as ex:
+                self.get_logger().warn(
+                    f'Waiting for transform base_link -> {laser_frame}: {ex}',
+                    throttle_duration_sec=2.0)
+                return None
+            q = t.transform.rotation
+            _, _, yaw = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
+            self.laser_offset = (t.transform.translation.x, t.transform.translation.y, yaw)
+            self.get_logger().info(
+                f'Laser offset in base_link: x={self.laser_offset[0]:.3f}, '
+                f'y={self.laser_offset[1]:.3f}, yaw={yaw:.3f}')
+        return self.laser_offset
+
     def scan_callback(self, msg: LaserScan):
         if not self.is_initialized or self.dist_map is None or self.last_odom_pose is None:
             return
+
+        # Without motion, another correction would only repeat the same evidence and
+        # collapse the particles into copies of one. Keep the transform alive instead.
+        if not self.moved and self.last_estimate is not None:
+            self.publish_map_to_odom_transform(*self.last_estimate, msg.header.stamp)
+            return
+
+        laser_offset = self.get_laser_offset(msg.header.frame_id)
+        if laser_offset is None:
+            return
+        laser_x, laser_y, laser_yaw = laser_offset
 
         ranges = np.array(msg.ranges)[::self.laser_step]
         angles = np.arange(len(msg.ranges))[::self.laser_step] * msg.angle_increment + msg.angle_min
@@ -175,6 +211,8 @@ class MonteCarloLocalizer(Node):
         if len(ranges) == 0:
             return
 
+        self.moved = False
+
         origin_x = self.map_info.origin.position.x
         origin_y = self.map_info.origin.position.y
         res = self.map_info.resolution
@@ -186,9 +224,14 @@ class MonteCarloLocalizer(Node):
         p_y = self.particles[:, 1:2]
         p_theta = self.particles[:, 2:3]
 
-        beam_angles = p_theta + angles  # (N, M)
-        hit_x = p_x + ranges * np.cos(beam_angles)
-        hit_y = p_y + ranges * np.sin(beam_angles)
+        # A particle is a base_link pose, so first move from there to the laser
+        cos_t, sin_t = np.cos(p_theta), np.sin(p_theta)
+        laser_px = p_x + cos_t * laser_x - sin_t * laser_y
+        laser_py = p_y + sin_t * laser_x + cos_t * laser_y
+
+        beam_angles = p_theta + laser_yaw + angles  # (N, M)
+        hit_x = laser_px + ranges * np.cos(beam_angles)
+        hit_y = laser_py + ranges * np.sin(beam_angles)
 
         # Convert continuous coordinates to discrete grid cell indices
         grid_u = np.floor((hit_x - origin_x) / res).astype(int)
@@ -226,6 +269,7 @@ class MonteCarloLocalizer(Node):
 
         # Publish visualizations and the critical map -> odom transform
         stamp = msg.header.stamp
+        self.last_estimate = (est_x, est_y, est_yaw)
         self.publish_particles(stamp)
         self.publish_map_to_odom_transform(est_x, est_y, est_yaw, stamp)
 

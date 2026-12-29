@@ -189,6 +189,20 @@ class PotentialFieldPlanner(Node):
             self.get_logger().warn(f'TF pose lookup failed: {e}', throttle_duration_sec=2.0)
             return None, None, None
 
+    def _get_robot_yaw_in_frame(self, frame_id):
+        """Robot heading in the given frame (the frame of the goal, normally map)."""
+        try:
+            t = self.tf_buffer.lookup_transform(
+                frame_id, 'base_link',
+                rclpy.time.Time(),
+                timeout=rclpy.duration.Duration(seconds=0.1))
+            q = t.transform.rotation
+            _, _, yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+            return yaw
+        except Exception as e:
+            self.get_logger().warn(f'TF heading lookup failed: {e}', throttle_duration_sec=2.0)
+            return None
+
     def _get_laser_offset_in_base_link(self, laser_frame, stamp):
         try:
             t = self.tf_buffer.lookup_transform(
@@ -229,11 +243,14 @@ class PotentialFieldPlanner(Node):
 
         # 1. Verify path exists
         if not self.waypoints or self.current_wp_idx >= len(self.waypoints):
-            self._publish_stop()
+            # Stop once, then stay silent. Sending zeros on every scan would
+            # fight other /cmd_vel publishers, such as the explorer's first spin.
+            if self.last_linear != 0.0 or self.last_angular != 0.0:
+                self._publish_stop()
             return
 
-        # 2. Get robot pose
-        rx, ry, ryaw = self._get_robot_pose_in_odom()
+        # 2. Get robot pose in odom (smooth, used only for stuck detection)
+        rx, ry, _ = self._get_robot_pose_in_odom()
         if rx is None:
             self._publish_stop()
             return
@@ -271,6 +288,12 @@ class PotentialFieldPlanner(Node):
                 if self.final_goal_pose:
                     q = self.final_goal_pose.orientation
                     _, _, target_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+
+                    # Goal heading and robot heading must be in the same frame
+                    ryaw = self._get_robot_yaw_in_frame(frame_id)
+                    if ryaw is None:
+                        self._publish_stop()
+                        return
                     yaw_error = math.atan2(math.sin(target_yaw - ryaw), math.cos(target_yaw - ryaw))
 
                     if abs(yaw_error) < GOAL_YAW_TOL:
